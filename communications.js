@@ -370,7 +370,7 @@ const Comm = {
   },
   record(r, kind = 'board') { return `<div class="comm-record"><div class="comm-record-head"><div><b>${esc(r.name)}</b><time class="hint">${esc(r.at ? new Date(r.at).toLocaleString() : '')}</time></div>${this.actions(r,kind)}</div>${kind === 'board' && this.hiddenRow(r) ? '<span class="hint comm-hidden-label">Hidden from the board</span>' : ''}${this.edit?.id === r.id && this.edit?.kind === kind ? this.editForm(r,kind) : `<div class="comm-text notes">${cleanHtml(r.text)}</div>`}${this.reactions(r,kind)}</div>`; },
   view() {
-    const spaces = this.spaces(), t = this.space();
+    const t = this.space();
     if (!t) return '<h1 class="page">Messages</h1><div class="empty">Your boards will appear after your ministry access is confirmed.</div>';
     const d = this.data[t.key], privateOn = DEMO || this.privateReady[t.key];
 

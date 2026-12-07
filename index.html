@@ -709,7 +709,7 @@ const CONFIG = {
 
 const onAppHost = !CONFIG.appHosts || CONFIG.appHosts.some(h => h.startsWith(".") ? location.hostname.endsWith(h) : location.hostname === h);
 // Bump together with CACHE in sw.js whenever the app changes.
-const APP_VERSION = "128";
+const APP_VERSION = "129";
 const DEMO = !CONFIG.clientId || /[?&]demo\b/.test(location.search) || !onAppHost;
 const SCOPES = ["User.Read", "User.ReadBasic.All", "Sites.ReadWrite.All"];
 
@@ -789,15 +789,15 @@ function normalize(id, f, emailById){
     email: lc(emailById ? emailById[f.NameLookupId] : f.email),
     personId: f.NameLookupId != null ? String(f.NameLookupId) : "",
     status: f.Status || "",
-    published: "", notes: "", first: "", timeOff: "", serving: [],
+    published: "", first: "", serving: [],
+    notes: !roster && lc(f.ServiceCategory) === "absent" ? String(f.Title || "") : "",   // an absence's note lives in Title
     birthday: f.Birthday ? (/^\d{4}-\d{2}-\d{2}$/.test(f.Birthday) ? f.Birthday : spDate(f.Birthday)) : "",
     phone: f.PhoneNumber || "",
     photoRaw: typeof f.Photo === "string" ? f.Photo : (f.Photo ? JSON.stringify(f.Photo) : ""),
     editable: roster,
     pendingEmail: /@/.test(f.Title || "") ? String(f.Title).trim() : "",
-    archived: lc(f.ArchiveStatus) === "archive",
     active: f.ActiveStatus || "",
-    gone: lc(f.ArchiveStatus) === "archive"
+    gone: lc(f.ArchiveStatus) === "archive"   // archived (one flag; the Archive button updates it)
   };
 }
 /* Anyone on the schedule without a Roster row still gets a (read-only) directory entry from their schedule rows. */
@@ -807,7 +807,7 @@ function buildPeople(rows){
   rows.filter(r => r.date).sort((a,b) => a.date.localeCompare(b.date)).forEach(r => {
     const key = r.email || lc(r.fullName); if (!key || have.has(key)) return;
     const p = by.get(key) || { id: "p-" + key, category: CONFIG.profileCategory, role: "", date: "", status: "", email: r.email,
-      fullName: "", first: "", birthday: "", phone: "", photoRaw: "", serving: [], notes: "", timeOff: "" };
+      fullName: "", first: "", birthday: "", phone: "", photoRaw: "", serving: [], notes: "" };
     if (r.fullName && r.fullName.trim() !== "--") p.fullName = r.fullName.trim();
     by.set(key, p);
   });
@@ -871,7 +871,12 @@ const LiveAPI = {
   signOut(){ return this.msal.logoutRedirect({ account: this.account }); },
   async token(){
     try { return (await this.msal.acquireTokenSilent({ scopes: SCOPES, account: this.account })).accessToken; }
-    catch(e){ return this.reauth(); }
+    catch(e){
+      // Only a real "please sign in again" sends the page to Microsoft; being offline or a slow network just fails this request.
+      const code = String(e && (e.errorCode || e.name) || "");
+      if (/interaction_required|login_required|consent_required|no_tokens_found|no_account|InteractionRequired/i.test(code)) return this.reauth();
+      throw e;
+    }
   },
   /* Microsoft wants the person to sign in again (about once a day for web apps). Many requests can
      find that out at once; only the first starts the sign-in, the rest wait while the page leaves. */
@@ -1003,13 +1008,20 @@ const LiveAPI = {
     return out;
   },
   /* Uploads an image to the site's Site Assets library (Lists/<list id>/) and returns the value an image column stores. */
+  /* The site's Site Assets library (looked up once). */
+  assetsDrive(){
+    if (!this._assets) this._assets = (async () => {
+      const drives = await this.g(`/sites/${this.siteId}/drives?$select=id,name,webUrl`);
+      const d = drives.value.find(x => /\/SiteAssets$/i.test(x.webUrl)) || drives.value.find(x => /site assets/i.test(x.name))
+        // Graph leaves the system Site Assets library out of /drives; ask for it by name instead.
+        || await this.g(`/sites/${this.siteId}/lists/${encodeURIComponent("Site Assets")}/drive?$select=id,name,webUrl`).catch(() => null);
+      if (!d) throw new Error("Couldn't find the site's Site Assets library.");
+      return d.id;
+    })().catch(e => { this._assets = null; throw e; });
+    return this._assets;
+  },
   async assetImage(listId, fileName, blob){
-    const drives = await this.g(`/sites/${this.siteId}/drives?$select=id,name,webUrl`);
-    const assets = drives.value.find(d => /\/SiteAssets$/i.test(d.webUrl)) || drives.value.find(d => /site assets/i.test(d.name))
-      // Graph leaves the system Site Assets library out of /drives; ask for it by name instead.
-      || await this.g(`/sites/${this.siteId}/lists/${encodeURIComponent("Site Assets")}/drive?$select=id,name,webUrl`).catch(() => null);
-    if (!assets) throw new Error("Couldn't find the site's Site Assets library.");
-    const up = await this.g(`/drives/${assets.id}/root:/Lists/${listId}/${fileName}:/content`, {
+    const up = await this.g(`/drives/${await this.assetsDrive()}/root:/Lists/${listId}/${fileName}:/content`, {
       method: "PUT", headers: { "Content-Type": "image/jpeg" }, body: blob });
     const u = new URL(up.webUrl);
     return JSON.stringify({ type: "thumbnail", fileName, serverUrl: u.origin, serverRelativeUrl: decodeURIComponent(u.pathname) });
@@ -1029,11 +1041,11 @@ const LiveAPI = {
     return String(r.id);
   },
   /* SharePoint's own API is needed for photos stored as row attachments (Graph can't read those). */
-  spOff: false,
+  spOff: 0,
   async spToken(){
-    if (this.spOff) return null;
+    if (Date.now() < this.spOff) return null;   // after a failure, wait a minute before trying again (not for good)
     try { return (await this.msal.acquireTokenSilent({ scopes: [`https://${CONFIG.siteHost}/AllSites.Read`], account: this.account })).accessToken; }
-    catch(e){ console.warn("SharePoint photo access isn't approved yet (AllSites.Read).", e); this.spOff = true; return null; }
+    catch(e){ console.warn("SharePoint photo access isn't available right now (AllSites.Read).", e); this.spOff = Date.now() + 60e3; return null; }
   },
   flyer(a){
     const k = "flyer|" + a.id + "|" + a.flyer;
@@ -1073,16 +1085,7 @@ const LiveAPI = {
     return this.cache.get(k);
   },
   async uploadPhoto(profile, blob){
-    const drives = await this.g(`/sites/${this.siteId}/drives?$select=id,name,webUrl`);
-    const assets = drives.value.find(d => /\/SiteAssets$/i.test(d.webUrl)) || drives.value.find(d => /site assets/i.test(d.name))
-      // Graph leaves the system Site Assets library out of /drives; ask for it by name instead.
-      || await this.g(`/sites/${this.siteId}/lists/${encodeURIComponent("Site Assets")}/drive?$select=id,name,webUrl`).catch(() => null);
-    if (!assets) throw new Error("Couldn't find the site's Site Assets library.");
-    const fileName = `profile_${profile.id}_${Date.now()}.jpg`;
-    const up = await this.g(`/drives/${assets.id}/root:/Lists/${CONFIG.listId}/${fileName}:/content`, {
-      method: "PUT", headers: { "Content-Type": "image/jpeg" }, body: blob });
-    const u = new URL(up.webUrl);
-    const raw = JSON.stringify({ type: "thumbnail", fileName, serverUrl: u.origin, serverRelativeUrl: decodeURIComponent(u.pathname) });
+    const raw = await this.assetImage(CONFIG.listId, `profile_${profile.id}_${Date.now()}.jpg`, blob);
     await this.update(profile.id, { Photo: raw });
     return raw;
   }
@@ -1173,7 +1176,7 @@ const myProfile = () => {
   return S.items.find(i => isProfile(i) && i.editable && !i.gone && names.has(lc(i.fullName))) || own[0];
 };
 const profileOf = i => S.items.find(p => isProfile(p) && ((i.email && p.email === i.email) || (p.fullName && p.fullName === i.fullName)));
-const filled = v => !!v && v.trim() !== "" && v.trim() !== "--";
+const filled = v => !!v && String(v).trim() !== "" && String(v).trim() !== "--";
 // Accepted: Status = Accepted. Pending request: Status = Pending and Service Category, Security Name and Placement are all filled in (not "--").
 const approved = i => lc(i.status) === "accepted";
 const pending  = i => lc(i.status) === "pending" && filled(i.category) && filled(i.fullName) && filled(i.role);
@@ -1372,7 +1375,7 @@ function cue(i, opts={}){
 
 const annEditing = () => !!S.annEdit && canEditAnns();
 const isEditor = () => DEMO || (S.me?.emails || []).some(e => CONFIG.editors.map(lc).includes(lc(e)));
-const canEditAnns = () => DEMO || (S.me?.emails || []).some(e => CONFIG.editors.map(lc).includes(lc(e)));
+const canEditAnns = isEditor;   // same people
 /* Home: a highlighted "Serving Today" card for the signed-in person (everyone, not just admins). */
 function todayHero(){
   const t = todayKey();
@@ -1422,7 +1425,6 @@ function toggleFlyerCollapsed(id){
 function viewHome(){
   const t = todayKey(), wk = addDays(t, 7);
   const todayShown = assignments().some(i => mine(i) && i.date === t && (approved(i) || pending(i)));   // the "You're Serving Today" card
-  const pend = assignments().filter(i => mine(i) && pending(i) && i.date >= t).sort(byDate);
   const up = [...assignments().filter(i => mine(i) && approved(i) && i.date >= t && i.date <= wk && !(todayShown && i.date === t)), ...birthdaysWeek()].sort(byDate);
   const first = myProfile()?.first || firstOf(S.me.name);
   // Soonest "Show Until" first; announcements with no end date go last, oldest first.
@@ -1602,8 +1604,8 @@ function noProfileMsg(){
 
 function absState(){
   if (!S.abs){
-    const p = myProfile(), t = todayKey(), now = new Date();
-    S.abs = { month: new Date(now.getFullYear(), now.getMonth(), 1), sel: new Set(p && p.timeOff && p.timeOff >= t ? [p.timeOff] : []), notes: "", sent: [] };
+    const now = new Date();
+    S.abs = { month: new Date(now.getFullYear(), now.getMonth(), 1), sel: new Set(), notes: "", sent: [] };
   }
   return S.abs;
 }
@@ -1640,7 +1642,6 @@ function viewAbsence(){
       <button class="btn blue block" type="submit" id="ab-submit">Submit Absence${picked.length > 1 ? ` (${picked.length} days)` : ""}</button></form>`;
 }
 
-const fmtBday = k => k ? fromKey(k).toLocaleDateString(undefined, {month:"long", day:"numeric"}) : "";
 /* Everyone in the Team Directory, for the admins' "Email All Team Members" button on Messages (communications.js). */
 function teamEmailPeople(){
   return S.items.filter(p => isProfile(p) && p.editable && !p.gone).map(p => ({ name: p.fullName || "", email: p.email || p.pendingEmail || "" }));
@@ -1766,7 +1767,7 @@ function viewProfile(){
 function adminPanel(){
   return isEditor() ? `<section class="panel install"><h2 class="section-label" style="margin:0">Admin</h2><p>Set placements on the upcoming Security schedule.</p><button class="btn blue" data-act="admin-open">${ICON.cal.replace("<svg",'<svg width="16" height="16"')}Edit Schedule</button></section>` : "";
 }
-const adminRows = () => { const t = todayKey(); return S.items.filter(i => !isProfile(i) && i.date && i.date >= t && !i.archived); };
+const adminRows = () => { const t = todayKey(); return S.items.filter(i => !isProfile(i) && i.date && i.date >= t && !i.gone); };
 function adminDates(){ return [...new Set(adminRows().map(i => i.date))].sort(); }
 function opts(list, cur, blank){
   const all = [...new Set([...(list || []), ...(cur ? [cur] : [])])];
@@ -1775,7 +1776,7 @@ function opts(list, cur, blank){
 function saveIcon(ready){ return `<button class="iconbtn notes-btn save-btn" type="submit" ${ready ? "" : "disabled"} aria-label="${ready ? "Confirm this placement" : "Save changes"}" title="${ready ? "Confirm" : "Save changes"}">${ICON.check}</button>`; }
 /* ---------- Edit Schedule: No Service days and the day's Service Category ---------- */
 const isNoService = i => lc(i.category || "") === lc(CONFIG.noServiceCategory);
-const svcFilled = v => !!v && String(v).trim() !== "" && String(v).trim() !== "--";
+const svcFilled = filled;
 const NOT_A_SERVICE = ["--", "🎂 Birthday", "Absent", "Declined", "No Show", "No Response"];
 function serviceChoices(){
   const all = (S.categories && S.categories.length) ? S.categories
@@ -1799,6 +1800,15 @@ function adminDayHeader(k, rows){
   return `<div class="admin-day"><h2 class="section-label">${esc(fmtLong(k))}</h2>${cat}</div>`;
 }
 /* The No Service notice (at the top of the day's roster), or the red button that marks the day. */
+/* Everything No Service removes: the whole date's schedule, every service on it (the prompt counts this same list). */
+const noSvcClearRows = k => S.items.filter(i => !isProfile(i) && i.date === k && !i.gone && !isNoService(i));
+function noSvcWarning(k){
+  const clear = noSvcClearRows(k); if (!clear.length) return "";
+  const people = clear.filter(i => !isSvcMarker(i)).length;
+  const svcs = [...new Set(clear.map(i => String(i.category || "").trim()).filter(isSvcCat))];
+  const who = people ? `the ${people} ${people === 1 ? "person" : "people"} scheduled` : "its service";
+  return ` This also clears the whole day: ${who}${svcs.length > 1 ? ` across ${svcs.map(esc).join(" and ")}` : ""} will be removed.`;
+}
 function adminNoService(k, rows){
   const ns = rows.filter(isNoService);
   if (ns.length){
@@ -1808,15 +1818,14 @@ function adminNoService(k, rows){
         <button class="btn yes" type="button" data-act="del-yes" data-ids="${ns.map(i => esc(i.id)).join(",")}" data-done="No Service removed for ${esc(fmtShort(k))}" ${S.delBusy ? "disabled" : ""}>${S.delBusy ? "Removing…" : "Yes, Remove"}</button>
         <button class="btn" type="button" data-act="del-keep" ${S.delBusy ? "disabled" : ""}>Cancel</button></div>` : ""}</div>`;
   }
-  const sched = rows.filter(i => !isNoService(i));
-  if (S.noSvcAsk === k) return `<div class="no-svc-ask"><span>Mark ${esc(fmtShort(k))} as No Service?${sched.length ? ` This also clears the schedule: the ${sched.length} ${sched.length === 1 ? "person" : "people"} on this date will be removed.` : ""}</span>
+  if (S.noSvcAsk === k) return `<div class="no-svc-ask"><span>Mark ${esc(fmtShort(k))} as No Service?${noSvcWarning(k)}</span>
     <button class="btn yes" data-act="no-service-yes" data-date="${k}" ${S.noSvcBusy ? "disabled" : ""}>${S.noSvcBusy ? (typeof S.noSvcBusy === "string" ? S.noSvcBusy : "Saving…") : "Yes, No Service"}</button>
     <button class="btn" data-act="no-service-keep" ${S.noSvcBusy ? "disabled" : ""}>Cancel</button></div>`;
   return `<div class="svc-btn-row"><button class="btn no-svc-btn" data-act="no-service" data-date="${k}">❌ Mark ${esc(fmtShort(k))} as No Service</button><button class="btn tpl-btn" data-act="svc-add-ask" data-date="${k}">＋ Add Service</button></div>`;
 }
 /* Add Positions: one row per Security Name in the Roster that isn't on the date yet.
    Service Category (and Call Time) are copied from the date's existing rows. */
-const rosterPeople = () => S.items.filter(p => isProfile(p) && p.editable && !p.archived && !p.gone).sort((a, b) => Number(a.id) - Number(b.id));
+const rosterPeople = () => S.items.filter(p => isProfile(p) && p.editable && !p.gone).sort((a, b) => Number(a.id) - Number(b.id));
 function templateMissing(rows){
   const have = rows.filter(i => !isNoService(i));
   return rosterPeople().filter(p => !isNonActive(p) && !have.some(i => (p.email && i.email === p.email) || (p.fullName && lc(i.fullName) === lc(p.fullName))));
@@ -1905,7 +1914,7 @@ function viewAdmin(){
   if (!S.adminDate || !dates.includes(S.adminDate)) S.adminDate = dates.find(d => d >= S.adminDate) || dates[0] || todayKey();
   if (!dates.includes(S.adminDate)) dates.push(S.adminDate);
   const k = S.adminDate;
-  const dayRows = S.items.filter(i => !isProfile(i) && (i.date === k && inSvc(i, svcNow(k))) && !i.archived);
+  const dayRows = S.items.filter(i => !isProfile(i) && (i.date === k && inSvc(i, svcNow(k))) && !i.gone);
   const rows = dayRows.filter(i => !isSvcMarker(i) && !isNoService(i)).sort((x, y) => Number(x.id) - Number(y.id));   // same order as the SharePoint list
   const chips = dates.map(d => { const x = fromKey(d); return `<button class="date-chip ${d === k ? "on" : ""}" data-act="admin-date" data-date="${d}" aria-pressed="${d === k}"><span>${x.toLocaleDateString(undefined,{weekday:"short"})}</span><b>${x.getDate()}</b><span>${x.toLocaleDateString(undefined,{month:"short"})}</span></button>`; }).join("");
   const cards = rows.map(i => {
@@ -1951,19 +1960,21 @@ function recentReplies(){
     if (!byThem) continue;
     out.push({ i, at, kind: st === "accepted" ? "accept" : "decline" });
   }
-  // Genuine Time Off submissions: here absences live on the person's own profile row
-  // (TimeOffDate + Notes), not as separate schedule rows.
-  for (const i of S.items){
-    if (!isProfile(i)) continue;
-    const notes = String(i.notes || ""); if (!/Dates of Absence/i.test(notes)) continue;
+  // Time Off submissions: one Absent row per day. Days one person sent together (within a few minutes) show as one entry.
+  const offs = new Map();
+  for (const i of S.absRows || []){
     const m = S.modById.get(String(i.id)); if (!m || !m.at) continue;
     const at = Date.parse(m.at); if (!(at >= since)) continue;
-    if (S.me && S.me.emails && m.by && S.me.emails.some(e => lc(e) === m.by)) continue;
-    out.push({ i, at, kind: "absence" });
+    if (S.me && S.me.emails && m.by && S.me.emails.some(e => lc(e) === m.by)) continue;   // not your own
+    const key = (i.email || lc(i.fullName)) + "|" + Math.floor(at / 3e5), r = offs.get(key);
+    if (r){ r.dates.push(i.date); r.at = Math.max(r.at, at); } else offs.set(key, { i, at, kind: "absence", dates: [i.date] });
   }
+  out.push(...offs.values());
   return out.sort((a, b) => b.at - a.at).slice(0, 12);
 }
-const newReplyCount = () => recentReplies().filter(r => r.at > repliesSeenAt).length;
+// The count (app icon) drops once the replies have been shown; the panel itself stays up for the rest of the visit.
+const repliesShownAt = () => { try { return Number(localStorage.getItem(REPLY_KEY) || 0); } catch(_){ return repliesSeenAt; } };
+const newReplyCount = () => { const seen = Math.max(repliesSeenAt, repliesShownAt()); return recentReplies().filter(r => r.at > seen).length; };
 function replyAgo(ms){
   const m = Math.round((Date.now() - ms) / 60000);
   if (m < 1) return "just now"; if (m < 60) return m + " min ago";
@@ -1974,8 +1985,8 @@ function repliesPanel(){
   // Only replies that came in since this admin last opened the app (like the NEW tag on announcements).
   const list = recentReplies().filter(r => r.at > repliesSeenAt); if (!isEditor() || !list.length) return "";
   const html = `<section><h2 class="section-label">Recent Replies <span class="count hot">${list.length}</span></h2>
-    <div class="panel replies">${list.map(({ i, at, kind }) => {
-      const absDates = kind === "absence" ? (String(i.notes || "").match(/Dates of Absence:<\/strong>\s*([^<]+)/i) || ["",""])[1].trim() : "";
+    <div class="panel replies">${list.map(({ i, at, kind, dates }) => {
+      const absDates = kind === "absence" ? [...new Set(dates)].sort().map(fmtShort).join("; ") : "";
       const sub = kind === "absence" ? esc(absDates) : `${esc(i.role || "")}${i.role ? " · " : ""}${esc(fmtShort(i.date))}`;
       const pill = kind === "accept" ? `<span class="pill ok">CONFIRMED</span>` : kind === "decline" ? `<span class="pill bad">DECLINED</span>` : `<span class="pill warn">TIME OFF</span>`;
       return `<div class="reply-row">${avatar(i, "sm")}
@@ -1985,7 +1996,6 @@ function repliesPanel(){
   try { localStorage.setItem(REPLY_KEY, String(Date.now())); } catch(_){}
   return html;
 }
-const pendingCount = () => S.me ? assignments().filter(i => mine(i) && pending(i) && i.date >= todayKey()).length : 0;
 /* Red dot + app-icon number (v95): the person's confirmed upcoming assignments that were assigned or changed
    since they last opened the app on this device (first open on a device: the last 7 days). They count for
    that visit; the next open starts fresh. Uses each row's SharePoint "Modified" time. */
@@ -2024,7 +2034,6 @@ async function shareApp(){
   try { await navigator.clipboard.writeText(text + "\n" + url); toast("Link copied. Paste it into a text or email to your team."); }
   catch(_){ prompt("Copy this link and send it to your team:", url); }
 }
-function shareBtn(){ return isEditor() ? `<button class="btn share-app" data-act="share-app">${ICON.share}Share App</button>` : ""; }
 const wantsInstall = /[?&]install\b/.test(location.search);
 function installGuide(force=false){
   if (!force && !wantsInstall) return "";
@@ -2234,19 +2243,18 @@ document.addEventListener("click", async e => {
     case "no-service-keep": S.noSvcAsk = null; render(); break;
     case "no-service-yes": {
       if (!isEditor() || S.noSvcBusy) break;
-      const k = b.dataset.date; S.noSvcBusy = true; render();
+      const k = b.dataset.date, clear = noSvcClearRows(k); let done = 0; S.noSvcBusy = true; render();
       try {
         // Clear the date's schedule first (rows go to the site's recycle bin), then add the No Service row.
-        const clear = S.items.filter(i => !isProfile(i) && i.date === k && !i.archived && !isNoService(i));
-        for (let n = 0; n < clear.length; n++){
+        for (let n = 0; n < clear.length; n++, done++){
           S.noSvcBusy = `Clearing ${n + 1} of ${clear.length}…`; render();
           await API.deleteItem(clear[n].id); S.items = S.items.filter(i => i.id !== clear[n].id);
         }
         S.noSvcBusy = "Saving…"; render();
         const id = await API.addRow(k, CONFIG.noServiceCategory);
-        const it = normalize(id, { ServiceCategory: CONFIG.noServiceCategory }); it.date = k; it.archived = false;
+        const it = normalize(id, { ServiceCategory: CONFIG.noServiceCategory }); it.date = k; it.gone = false;
         S.items.push(it); S.noSvcAsk = null; S.adminExtra = k; S.adminDate = k; toast(`${fmtShort(k)} marked as No Service${clear.length ? ` (${clear.length} removed)` : ""}`);
-      } catch(err){ toast("Couldn't mark it. " + err.message, true); }
+      } catch(err){ toast((done ? `Removed ${done} of ${clear.length}, then stopped: it isn't marked No Service yet. Try again. ` : "Couldn't mark it. ") + err.message, true); }
       S.noSvcBusy = false; render(); break;
     }
     case "tpl": S.tplAsk = b.dataset.date; render(); break;
@@ -2255,7 +2263,7 @@ document.addEventListener("click", async e => {
       if (!isEditor() || S.tplBusy) break;
       const k = b.dataset.date, cat = ($("#tpl-cat")?.value || "").trim();
       if (!cat){ toast("Choose a Service Category first.", true); break; }
-      const rows = S.items.filter(i => !isProfile(i) && (i.date === k && inSvc(i, svcNow(k))) && !i.archived);
+      const rows = S.items.filter(i => !isProfile(i) && (i.date === k && inSvc(i, svcNow(k))) && !i.gone);
       const miss = templateMissing(rows), call = templateCallTime(rows);
       let added = 0;
       try {
@@ -2265,7 +2273,7 @@ document.addEventListener("click", async e => {
           if (p.personId) extra.NameLookupId = String(p.personId);
           if (call) extra.CallTime = call;
           const id = await API.addRow(k, cat, extra);
-          const it = normalize(id, { ...extra, ServiceCategory: cat, email: p.email }); it.date = k; it.archived = false;
+          const it = normalize(id, { ...extra, ServiceCategory: cat, email: p.email }); it.date = k; it.gone = false;
           it.email = p.email; it.personId = p.personId || "";
           S.items.push(it); added++;
         }
@@ -2399,21 +2407,21 @@ document.addEventListener("submit", async e => {
     const A = absState(), dates = [...A.sel].sort(), notes = $("#ab-notes").value.trim();
     if (!dates.length){ toast("Tap the days you'll be away on the calendar.", true); return; }
     const btn = $("#ab-submit"); btn.disabled = true; btn.textContent = "Submitting…";
-    // Time Off Date holds the first day; every day (and any note) goes in Notes for the schedule team.
-    const html = `<p><strong>Dates of Absence:</strong> ${dates.map(k => esc(fmtShort(k))).join("; ")}</p>` + (notes ? `<p>${esc(notes).replace(/\n/g,"<br>")}</p>` : "");
+    // One "Absent" row per day (this list has no Notes or Time Off Date column): the row's Title carries any
+    // note, and the rows reach RCI Serve's Pastors dashboard (Leader Absences), like Productions.
+    const note = ("Time off" + (notes ? ": " + notes.replace(/\s+/g, " ") : "")).slice(0, 255);
+    S.absRows = S.absRows || [];
     try {
-      await API.update(p.id, { TimeOffDate: toSp(dates[0]), Notes: html });
-      // One "Absent" row per day so the absence reaches RCI Serve's Pastors dashboard (Leader Absences), like Productions.
-      S.absRows = S.absRows || [];
       for (const k of dates){
         if (S.absRows.some(i => i.date === k && mine(i))) continue;
-        const extra = { SecurityName: p.fullName, Placement: "--", Status: "Unavailable", ArchiveStatus: "Active", Notes: html };
+        const extra = { Title: note, SecurityName: p.fullName, Placement: "--", Status: "Unavailable", ArchiveStatus: "Active" };
         if (p.personId) extra.NameLookupId = String(p.personId);
         const id = await API.addRow(k, "Absent", extra);
-        S.absRows.push({ id, date: k, category: "Absent", fullName: p.fullName, email: p.email || (S.me && S.me.emails && S.me.emails[0]) || "", personId: p.personId || "", status: "Unavailable", notes: html });
+        S.absRows.push({ id, date: k, category: "Absent", fullName: p.fullName, email: p.email || (S.me && S.me.emails && S.me.emails[0]) || "", personId: p.personId || "", status: "Unavailable", notes: note });
       }
-      p.timeOff = dates[0]; p.notes = html; A.sent = dates; A.notes = ""; S.absenceDone = true; render();
-    } catch(err){ toast("Couldn't submit your absence. " + err.message, true); btn.disabled = false; btn.textContent = "Submit Absence"; }
+      A.sent = dates; A.notes = ""; S.absenceDone = true; render();
+    } catch(err){ toast("Couldn't submit your absence. " + err.message, true); btn.disabled = false; btn.textContent = "Submit Absence"; render(); }
+    return;
   }
   if (e.target.classList.contains("admin-row")){
     if (!isEditor()) return;
@@ -2594,7 +2602,6 @@ async function linkPendingPeople(){
 /* About page (admins): help give someone without a linked account access to the SharePoint site. */
 /* Admins can archive someone (hidden from the Team Directory, birthdays and scheduling, but kept in the list
    so they can be restored) or delete their Roster row. Archived = Archive Status is set to Archive. */
-const goneName = n => !!n && S.items.some(i => isProfile(i) && i.gone && lc(i.fullName) === lc(n)) && !S.items.some(i => isProfile(i) && !i.gone && lc(i.fullName) === lc(n));
 const canManage = p => isEditor() && !!p && p.id != null && !String(p.id).startsWith("p-") && isProfile(p) && p.editable !== false;
 async function archiveWrite(id, on){
   const f = { ArchiveStatus: on ? "Archive" : "Active" };
@@ -2654,13 +2661,7 @@ const personAdminEmail = p => (Onboarding.email(p) || "").toLowerCase();
 const isAdminPerson = p => !!adminTag(p);
 const adminStar = p => isAdminPerson(p) ? `<span class="admin-star" title="Admin" aria-label="Admin">★</span>` : "";
 const starTile = (html, p) => isAdminPerson(p) ? html.replace(/^(\s*<button[^>]*>)/, "$1" + adminStar(p)) : html;
-async function appAssetsDrive(){
-  const drives = await API.g(`/sites/${API.siteId}/drives?$select=id,name,webUrl`);
-  const d = drives.value.find(x => /\/SiteAssets$/i.test(x.webUrl)) || drives.value.find(x => /site assets/i.test(x.name))
-    || await API.g(`/sites/${API.siteId}/lists/${encodeURIComponent("Site Assets")}/drive?$select=id`).catch(() => null);
-  if (!d) throw new Error("Couldn't find the site's Site Assets library.");
-  return d.id;
-}
+const appAssetsDrive = () => API.assetsDrive();
 async function readAdminsFile(id){
   try { const v = await API.g(`/drives/${id}/root:/app/admins.json:/content`); return Array.isArray(v) ? v.map(e => String(e).toLowerCase()) : []; }
   catch(e){ if (e.status === 404) return []; throw e; }
@@ -2696,19 +2697,6 @@ function adminSlot(p){
   const btn = `<button class="btn admin-toggle ${on ? "off" : ""}" data-act="admin-set" data-id="${esc(p.id)}" data-on="${on ? "0" : "1"}" ${busy ? "disabled" : ""}>${busy ? "Saving…" : on ? "Remove Admin" : "☆ Make Admin"}</button>`;
   return on ? `<span class="admin-slot">${tag}${btn}</span>` : btn;
 }
-function adminControl(p){
-  if (!isEditor() || !p || p.gone || p.id == null || String(p.id).startsWith("p-")) return "";
-  const em = personAdminEmail(p), on = isAdminPerson(p), built = BASE_EDITORS.includes(em), busy = S.busy.has("adm-" + p.id);
-  const me = !DEMO && S.me && S.me.emails.some(e => String(e).toLowerCase() === em);
-  const nm = esc(p.first || firstOf(p.fullName) || "them");
-  let body;
-  if (!em) body = `<p class="hint" style="margin:0">Add or link ${nm}’s email first; admin access goes by the email they sign in with.</p>`;
-  else if (built) body = `<p class="hint" style="margin:0">${nm} is a built-in admin for this app.</p>`;
-  else if (on && me) body = `<p class="hint" style="margin:0">You're an admin. Another admin can remove your admin access.</p>`;
-  else body = `<p class="hint" style="margin:0">${on ? `${nm} can edit the schedule, announcements and the team.` : `Admins can edit the schedule, announcements and the team.`}</p>
-      <div class="actions"><button class="btn ${on ? "decline-soft" : "blue"}" data-act="admin-set" data-id="${esc(p.id)}" data-on="${on ? "0" : "1"}" ${busy ? "disabled" : ""}>${busy ? "Saving…" : on ? "Remove Admin" : "★ Make Admin"}</button></div>`;
-  return `<section class="panel stack admin-ctl"><h2 class="section-label" style="margin:0">Admin Privileges</h2>${body}</section>`;
-}
 /* Admins: edit a team member's About card (birthday, phone; email too while it isn't linked to a sign-in). */
 const canEditCard = p => isEditor() && !!p && p.id != null && !String(p.id).startsWith("p-") && isProfile(p) && p.editable !== false;
 function cardEditBtn(p){
@@ -2733,20 +2721,6 @@ function adminTag(p){
   const hit = [p && p.email, p && p.pendingEmail].filter(Boolean).some(e => ed.includes(norm(e)));
   return hit ? `<span class="pill admin-tag" title="Can edit the schedule and announcements">★ Admin</span>` : "";
 
-}
-/* The site user id for an email (adds the person to the site's user list if needed). */
-async function siteUserId(email){
-  if (!email) return "";
-  const known = (S.users || []).find(u => lc(u.email) === lc(email)); if (known) return String(known.id);
-  if (DEMO) return "";
-  try {
-    const tok = (await API.msal.acquireTokenSilent({ scopes: [`https://${CONFIG.siteHost}/AllSites.Write`], account: API.account })).accessToken;
-    const res = await fetch(`https://${CONFIG.siteHost}${CONFIG.sitePath}/_api/web/ensureuser`, { method: "POST",
-      headers: { Authorization: "Bearer " + tok, Accept: "application/json;odata=nometadata", "Content-Type": "application/json;odata=nometadata" },
-      body: JSON.stringify({ logonName: email }) });
-    if (!res.ok) return "";
-    return String((await res.json()).Id || "");
-  } catch(e){ return ""; }
 }
 
 /* Onboarding uses the signed-in leader's delegated permissions. No service keys. */
@@ -2991,7 +2965,6 @@ const Onboarding = {
   panel(p){
     if(!isEditor() || !this.writable(p)) return '';
     if(p.accessStatus==='Complete') return '';   // shown only as the green flag on the photo card
-    const status=['Pending','Complete','Failed'].includes(p.accessStatus)?p.accessStatus:'Pending';
     const id=String(p.id), busy=this.busy.has(id);
     const detail=this.schemaError || this.details.get(id) || (p.accessStatus==='Complete'
       ? 'Microsoft access and onboarding are complete.'
@@ -3044,6 +3017,18 @@ start();
 /* When someone comes back to an app that's already open, check for a newer version and refresh to it,
    unless they're in the middle of editing something. */
 let lastVersionCheck = 0;
+/* Anything typed or picked that isn't saved yet: a reload would lose it, so the update waits.
+   (A lit ✓ alone doesn't count: a waiting placement shows one without anything being changed.) */
+function pageHasUnsavedWork(){
+  const changed = el => el.tagName === "SELECT" ? el.value !== ((el.querySelector("option[selected]") || el.options[0] || {}).value ?? "")
+    : el.type === "checkbox" || el.type === "radio" ? el.checked !== el.defaultChecked : el.value !== el.defaultValue;
+  if ([...document.querySelectorAll("main input:not([type=hidden]):not([type=search]), main textarea, main select")].some(changed)) return true;
+  if (document.querySelector('main [contenteditable="true"]')?.textContent.trim()) return true;   // Messages editor
+  const strip = v => String(v || "").replace(/<[^>]*>|&nbsp;/g, "").trim();
+  if (typeof Comm !== "undefined" && Object.values(Comm.drafts || {}).some(d => d && (strip(d.title) || strip(d.body)))) return true;
+  if (S.abs && !S.absenceDone && (S.abs.sel.size || S.abs.notes)) return true;   // absence days picked, not sent
+  return false;
+}
 async function checkForUpdate(){
   if (DEMO || Date.now() - lastVersionCheck < 30000) return;
   lastVersionCheck = Date.now();
@@ -3051,8 +3036,8 @@ async function checkForUpdate(){
     const text = await fetch("index.html?v=" + Date.now(), { cache: "no-store" }).then(r => r.ok ? r.text() : "");
     const live = (text.match(/APP_VERSION = "([^"]+)"/) || [])[1];
     if (!live || live === APP_VERSION) return;
-    const busy = S.annEdit || (S.adminUnlocked && S.adminUnlocked.size) || document.querySelector(".save-btn:not(:disabled)")
-      || document.querySelector("#wall-text, #ann-text")?.value || document.activeElement?.closest("#personForm");
+    const busy = S.annEdit || (S.adminUnlocked && S.adminUnlocked.size) || pageHasUnsavedWork()
+      || document.activeElement?.closest("#personForm");
     if (busy){ toast("A new version of the app is ready. It will load next time you open it."); return; }
     navigator.serviceWorker?.getRegistration().then(r => r && r.update()).catch(() => {});
     location.reload();
